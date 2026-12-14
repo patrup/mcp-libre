@@ -7,6 +7,7 @@ and other LibreOffice formats.
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import subprocess
@@ -14,6 +15,11 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+try:  # POSIX only; the in-process lock stands in elsewhere
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
 from typing import Any, Dict, List, Optional, Union
 from dataclasses import dataclass
 from datetime import datetime
@@ -71,35 +77,112 @@ class SpreadsheetData(BaseModel):
 # Helper functions
 # LibreOffice refuses to run two instances against one user profile: the
 # second either blocks on the lock or exits having done nothing. Tools are
-# dispatched on a thread pool, so two callers really can arrive at once --
-# give each invocation a private profile, and serialise anyway, because a
-# conversion is the most memory-hungry thing this server does.
+# dispatched on a thread pool, so two callers really can arrive at once.
+# One lock covers threads in this process; an flock on the profile covers a
+# second server process pointed at the same profile directory.
 _LIBREOFFICE_LOCK = threading.Lock()
 
 DEFAULT_TIMEOUT = int(os.environ.get("MCP_LIBRE_TIMEOUT", "120"))
 
 
+def _soffice_candidates() -> List[str]:
+    """Executables to try, best first.
+
+    `MCP_LIBRE_SOFFICE` pins one outright. The packaged `soffice` is a shell
+    script that execs `oosplash`, which is only a launcher; `soffice.bin` is
+    the office itself and is the way past a broken or unloadable AppArmor
+    transition on `oosplash`, which fails as "ERROR 4 forking process".
+    """
+    override = os.environ.get("MCP_LIBRE_SOFFICE")
+    if override:
+        return [override]
+    return [
+        'libreoffice',
+        'loffice',
+        'soffice',
+        '/usr/lib/libreoffice/program/soffice.bin',
+    ]
+
+
+def _profile_dir() -> Path:
+    """The LibreOffice user profile, kept between runs.
+
+    It has to be a real directory the service can write. Under a hardened
+    systemd unit that means pointing MCP_LIBRE_PROFILE_DIR somewhere in
+    ReadWritePaths.
+    """
+    configured = os.environ.get("MCP_LIBRE_PROFILE_DIR")
+    profile = (
+        Path(configured)
+        if configured
+        else Path(tempfile.gettempdir()) / "mcp-libre-profile"
+    )
+    profile.mkdir(parents=True, exist_ok=True)
+    return profile
+
+
+@contextlib.contextmanager
+def _profile_guard(profile: Path):
+    """Hold the profile against other processes for the length of a run."""
+    if fcntl is None:  # not POSIX; the in-process lock is all there is
+        yield
+        return
+    lock_path = profile / ".mcp-libre.lock"
+    with open(lock_path, "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _warm_profile(executable: str, profile: Path, timeout: int) -> None:
+    """Build the user profile before asking LibreOffice to do real work.
+
+    The first run against a fresh profile builds it and exits without
+    processing the document -- silently on some versions, with rc=81 on
+    LibreOffice 26.x. A conversion that quietly produces nothing is a far
+    worse failure than a slow one, so the profile is built explicitly.
+    """
+    if (profile / "user").is_dir():
+        return
+    subprocess.run(
+        [executable, f"-env:UserInstallation=file://{profile}",
+         "--headless", "--terminate_after_init"],
+        capture_output=True, text=True, timeout=timeout, check=False,
+    )
+
+
 def _run_libreoffice_command(args: List[str], timeout: Optional[int] = None) -> subprocess.CompletedProcess:
     """Run a LibreOffice command with proper error handling"""
     timeout = DEFAULT_TIMEOUT if timeout is None else timeout
+    candidates = _soffice_candidates()
     try:
-        with _LIBREOFFICE_LOCK, tempfile.TemporaryDirectory(prefix="lo-profile-") as profile:
-            profile_arg = f"-env:UserInstallation=file://{profile}"
-            # Try different common LibreOffice executable names
-            for executable in ['libreoffice', 'loffice', 'soffice']:
-                try:
-                    cmd = [executable, profile_arg] + args
-                    result = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        text=True,
-                        timeout=timeout,
-                        check=False
-                    )
-                    if result.returncode == 0 or executable == 'soffice':  # soffice might work even if return code != 0
+        with _LIBREOFFICE_LOCK:
+            profile = _profile_dir()
+            with _profile_guard(profile):
+                profile_arg = f"-env:UserInstallation=file://{profile}"
+                last_result = None
+                for index, executable in enumerate(candidates):
+                    is_last = index == len(candidates) - 1
+                    try:
+                        _warm_profile(executable, profile, timeout)
+                        result = subprocess.run(
+                            [executable, profile_arg] + args,
+                            capture_output=True,
+                            text=True,
+                            timeout=timeout,
+                            check=False
+                        )
+                    except FileNotFoundError:
+                        continue
+                    # LibreOffice can succeed with a non-zero status, so the
+                    # last candidate's result is reported either way.
+                    if result.returncode == 0 or is_last:
                         return result
-                except FileNotFoundError:
-                    continue
+                    last_result = result
+                if last_result is not None:
+                    return last_result
 
         raise FileNotFoundError("LibreOffice executable not found. Please install LibreOffice.")
     except subprocess.TimeoutExpired:

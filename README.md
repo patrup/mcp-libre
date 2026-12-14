@@ -191,6 +191,28 @@ export MCP_LIBRE_WRITABLE=/work,/outbox     # reads anywhere, writes here only
 | `MCP_LIBRE_MAX_SEARCH_FILES` | `25` | cap on documents a remote search downloads |
 | `MCP_LIBRE_ROOT` | `/` | where `documents://` starts listing |
 
+Two more apply in either storage mode:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MCP_LIBRE_SOFFICE` | autodetected | pin the LibreOffice executable |
+| `MCP_LIBRE_PROFILE_DIR` | `$TMPDIR/mcp-libre-profile` | LibreOffice user profile |
+| `MCP_LIBRE_TIMEOUT` | `120` | seconds before a LibreOffice run is abandoned |
+
+The profile is built once with `--terminate_after_init` and reused. That is
+not an optimisation: the first run against a *fresh* profile builds it and
+exits without processing the document — silently on some versions, with
+rc=81 on LibreOffice 26.x — so a per-run profile makes every conversion a
+no-op. Runs are serialised by an in-process lock plus an `flock` on the
+profile, since LibreOffice will not share one between instances.
+
+`MCP_LIBRE_SOFFICE` is worth knowing about on servers: the packaged
+`soffice` is a shell script that execs `oosplash`, a launcher, and if
+`oosplash`'s AppArmor profile cannot transition to the `soffice.bin` one it
+fails with the unhelpful `ERROR 4 forking process`. Pointing this at
+`/usr/lib/libreoffice/program/soffice.bin` goes straight to the office
+itself. It is also tried automatically as a last resort.
+
 Notes:
 
 - **Uploads are atomic.** A document is uploaded beside its destination and
