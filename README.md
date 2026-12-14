@@ -145,6 +145,103 @@ python src/main.py --test
 | `watch_document_changes` | Monitor document changes in real-time |
 | `refresh_document_in_libreoffice` | Force document refresh in GUI |
 
+The last four need a LibreOffice GUI on the same machine as the documents, so
+they are unavailable when remote storage is configured (see below) and say so
+rather than failing obscurely.
+
+## 📡 Remote documents (FTP)
+
+By default the server reads and writes the local filesystem, exactly as it
+always has. Set `MCP_LIBRE_STORAGE=ftp` and it works on documents that live on
+an FTP server instead, which lets the server run somewhere other than where the
+documents are:
+
+```
+   MCP client  ──▶  mcp-libre  ──▶  FTP server
+                      │                (documents live here)
+                      └── scratch copy + soffice --headless
+```
+
+Each tool call fetches what it needs into a scratch directory, runs LibreOffice
+against the local copy, uploads anything it produced, and reports the *remote*
+paths back to the caller. Nothing is base64'd through the model's context, and
+no tool had to be rewritten -- each one is wrapped by a decorator that declares
+which of its arguments are paths.
+
+```bash
+export MCP_LIBRE_STORAGE=ftp
+export MCP_LIBRE_FTP_HOST=10.0.0.1
+export MCP_LIBRE_FTP_USER=documents
+export MCP_LIBRE_FTP_PASSWORD=...
+export MCP_LIBRE_WRITABLE=/work,/outbox     # reads anywhere, writes here only
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MCP_LIBRE_STORAGE` | `local` | `local` or `ftp` |
+| `MCP_LIBRE_FTP_HOST` | `127.0.0.1` | FTP host |
+| `MCP_LIBRE_FTP_PORT` | `21` | FTP port |
+| `MCP_LIBRE_FTP_USER` | — | FTP username |
+| `MCP_LIBRE_FTP_PASSWORD` | — | FTP password |
+| `MCP_LIBRE_FTP_TLS` | off | `1` for FTPS (explicit TLS) |
+| `MCP_LIBRE_FTP_TIMEOUT` | `30` | socket timeout, seconds |
+| `MCP_LIBRE_WRITABLE` | everywhere | comma-separated prefixes that may be written |
+| `MCP_LIBRE_SCRATCH_DIR` | `$TMPDIR/mcp-libre` | where copies are staged |
+| `MCP_LIBRE_MAX_FILE_BYTES` | 50 MB | refuse to fetch anything larger |
+| `MCP_LIBRE_MAX_SEARCH_FILES` | `25` | cap on documents a remote search downloads |
+| `MCP_LIBRE_ROOT` | `/` | where `documents://` starts listing |
+
+Two more apply in either storage mode:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MCP_LIBRE_SOFFICE` | autodetected | pin the LibreOffice executable |
+| `MCP_LIBRE_PROFILE_DIR` | `$TMPDIR/mcp-libre-profile` | LibreOffice user profile |
+| `MCP_LIBRE_TIMEOUT` | `120` | seconds before a LibreOffice run is abandoned |
+
+The profile is built once with `--terminate_after_init` and reused. That is
+not an optimisation: the first run against a *fresh* profile builds it and
+exits without processing the document — silently on some versions, with
+rc=81 on LibreOffice 26.x — so a per-run profile makes every conversion a
+no-op. Runs are serialised by an in-process lock plus an `flock` on the
+profile, since LibreOffice will not share one between instances.
+
+`MCP_LIBRE_SOFFICE` is worth knowing about on servers: the packaged
+`soffice` is a shell script that execs `oosplash`, a launcher, and if
+`oosplash`'s AppArmor profile cannot transition to the `soffice.bin` one it
+fails with the unhelpful `ERROR 4 forking process`. Pointing this at
+`/usr/lib/libreoffice/program/soffice.bin` goes straight to the office
+itself. It is also tried automatically as a last resort.
+
+Notes:
+
+- **Uploads are atomic.** A document is uploaded beside its destination and
+  renamed into place, so a transfer that dies halfway cannot leave a truncated
+  file that looks like a finished one.
+- **`MCP_LIBRE_WRITABLE` is the access control.** Reads may range over the
+  whole store; writes are confined to the directories that exist to receive
+  them, and are refused before anything is transferred.
+- **`search_documents` requires a `search_path` when remote**, because
+  searching content means fetching and converting every candidate. It is also
+  capped, and says so when it stops early.
+
+## 🌐 Network transport
+
+The server speaks stdio by default. To run it as a shared service -- which is
+the point of remote storage -- set `MCP_LIBRE_TRANSPORT`:
+
+```bash
+export MCP_LIBRE_TRANSPORT=streamable-http
+export MCP_LIBRE_HOST=10.0.0.2      # never a public address: no auth
+export MCP_LIBRE_PORT=8004
+```
+
+`MCP_LIBRE_ALLOWED_HOSTS` sets the `Host` headers the transport will accept.
+It defaults to the bind address with and without the port; set it explicitly
+behind a proxy or a hostname. **This server has no authentication of its own**,
+so only ever bind it to an address that the surrounding network already
+protects.
+
 ## 📚 Documentation
 
 - **[Prerequisites](docs/PREREQUISITES.md)**: Quick reference for system requirements
