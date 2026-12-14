@@ -8,8 +8,10 @@ and other LibreOffice formats.
 
 import asyncio
 import json
+import os
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -19,6 +21,11 @@ from datetime import datetime
 import httpx
 from pydantic import BaseModel, Field
 from mcp.server.fastmcp import FastMCP
+
+try:  # installed as a package
+    from . import storage
+except ImportError:  # run as a script, which is how the server starts
+    import storage
 
 # Initialize FastMCP server
 mcp = FastMCP("LibreOffice MCP Server")
@@ -62,25 +69,38 @@ class SpreadsheetData(BaseModel):
 
 
 # Helper functions
-def _run_libreoffice_command(args: List[str], timeout: int = 30) -> subprocess.CompletedProcess:
+# LibreOffice refuses to run two instances against one user profile: the
+# second either blocks on the lock or exits having done nothing. Tools are
+# dispatched on a thread pool, so two callers really can arrive at once --
+# give each invocation a private profile, and serialise anyway, because a
+# conversion is the most memory-hungry thing this server does.
+_LIBREOFFICE_LOCK = threading.Lock()
+
+DEFAULT_TIMEOUT = int(os.environ.get("MCP_LIBRE_TIMEOUT", "120"))
+
+
+def _run_libreoffice_command(args: List[str], timeout: Optional[int] = None) -> subprocess.CompletedProcess:
     """Run a LibreOffice command with proper error handling"""
+    timeout = DEFAULT_TIMEOUT if timeout is None else timeout
     try:
-        # Try different common LibreOffice executable names
-        for executable in ['libreoffice', 'loffice', 'soffice']:
-            try:
-                cmd = [executable] + args
-                result = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    check=False
-                )
-                if result.returncode == 0 or executable == 'soffice':  # soffice might work even if return code != 0
-                    return result
-            except FileNotFoundError:
-                continue
-        
+        with _LIBREOFFICE_LOCK, tempfile.TemporaryDirectory(prefix="lo-profile-") as profile:
+            profile_arg = f"-env:UserInstallation=file://{profile}"
+            # Try different common LibreOffice executable names
+            for executable in ['libreoffice', 'loffice', 'soffice']:
+                try:
+                    cmd = [executable, profile_arg] + args
+                    result = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        check=False
+                    )
+                    if result.returncode == 0 or executable == 'soffice':  # soffice might work even if return code != 0
+                        return result
+                except FileNotFoundError:
+                    continue
+
         raise FileNotFoundError("LibreOffice executable not found. Please install LibreOffice.")
     except subprocess.TimeoutExpired:
         raise TimeoutError(f"LibreOffice command timed out after {timeout} seconds")
@@ -102,6 +122,7 @@ def _get_document_info(file_path: str) -> DocumentInfo:
 # Core LibreOffice Tools
 
 @mcp.tool()
+@storage.backed(writes=["path"])
 def create_document(path: str, doc_type: str = "writer", content: str = "") -> DocumentInfo:
     """Create a new LibreOffice document
     
@@ -248,6 +269,7 @@ def create_document(path: str, doc_type: str = "writer", content: str = "") -> D
 
 
 @mcp.tool()
+@storage.backed(reads=["path"])
 def read_document_text(path: str) -> TextContent:
     """Extract text content from a LibreOffice document
     
@@ -348,6 +370,7 @@ def _extract_text_from_odt(file_path: str) -> str:
 
 
 @mcp.tool()
+@storage.backed(reads=["source_path"], writes=["target_path"])
 def convert_document(source_path: str, target_path: str, target_format: str) -> ConversionResult:
     """Convert a document to a different format
     
@@ -411,6 +434,7 @@ def convert_document(source_path: str, target_path: str, target_format: str) -> 
 
 
 @mcp.tool()
+@storage.backed(reads=["path"])
 def get_document_info(path: str) -> DocumentInfo:
     """Get detailed information about a LibreOffice document
     
@@ -421,6 +445,7 @@ def get_document_info(path: str) -> DocumentInfo:
 
 
 @mcp.tool()
+@storage.backed(reads=["path"])
 def read_spreadsheet_data(path: str, sheet_name: Optional[str] = None, max_rows: int = 100) -> SpreadsheetData:
     """Read data from a LibreOffice Calc spreadsheet
     
@@ -472,6 +497,7 @@ def read_spreadsheet_data(path: str, sheet_name: Optional[str] = None, max_rows:
 
 
 @mcp.tool()
+@storage.backed(updates=["path"])
 def insert_text_at_position(path: str, text: str, position: str = "end") -> DocumentInfo:
     """Insert text into a LibreOffice Writer document
     
@@ -741,7 +767,19 @@ def _recreate_document_with_content(path: str, content: str):
 def list_documents() -> List[str]:
     """List all LibreOffice documents in common locations"""
     documents = []
-    
+
+    store = storage.backend()
+    if store.remote:
+        # "Common locations" has no meaning on a remote store: list it from
+        # its root instead, which is the whole document area.
+        root = os.environ.get("MCP_LIBRE_ROOT", "/")
+        with store.connect() as conn:
+            return sorted(
+                found
+                for found in store.walk(conn, root)
+                if Path(found).suffix.lower() in storage.DOCUMENT_EXTENSIONS
+            )
+
     # Common document locations
     search_paths = [
         Path.home() / "Documents",
@@ -791,7 +829,20 @@ def search_documents(query: str, search_path: Optional[str] = None) -> List[Dict
         search_path: Directory to search in (default: common document locations)
     """
     results = []
-    
+    extensions = {'.odt', '.ods', '.odp', '.odg', '.doc', '.docx', '.txt'}
+
+    store = storage.backend()
+    if store.remote:
+        # Searching content means fetching and converting every candidate.
+        # That is merely slow on a local disk and genuinely expensive over a
+        # network, so a remote search is narrowed to one directory and capped.
+        if not search_path:
+            raise ValueError(
+                "search_path is required when documents are stored remotely: "
+                "searching the whole store would download every document in it"
+            )
+        return _search_remote(query, search_path, extensions)
+
     if search_path:
         search_paths = [Path(search_path)]
     else:
@@ -800,9 +851,7 @@ def search_documents(query: str, search_path: Optional[str] = None) -> List[Dict
             Path.home() / "Desktop",
             Path.cwd()
         ]
-    
-    extensions = {'.odt', '.ods', '.odp', '.odg', '.doc', '.docx', '.txt'}
-    
+
     for search_dir in search_paths:
         if not search_dir.exists():
             continue
@@ -833,6 +882,54 @@ def search_documents(query: str, search_path: Optional[str] = None) -> List[Dict
     return results
 
 
+def _search_remote(query: str, search_path: str, extensions: set) -> List[Dict[str, Any]]:
+    """Search a remote directory, one document at a time.
+
+    Each candidate is fetched and text-converted, so the number of them is
+    capped (MCP_LIBRE_MAX_SEARCH_FILES). Candidates beyond the cap are left
+    unexamined rather than silently reported as not matching.
+    """
+    store = storage.backend()
+    limit = storage.max_search_files()
+    results: List[Dict[str, Any]] = []
+
+    with store.connect() as conn:
+        candidates = [
+            found
+            for found in store.walk(conn, search_path)
+            if Path(found).suffix.lower() in extensions
+        ]
+    examined = sorted(candidates)[:limit]
+
+    for doc_path in examined:
+        try:
+            content = read_document_text(doc_path)
+            if query.lower() in content.content.lower():
+                results.append({
+                    "path": doc_path,
+                    "filename": Path(doc_path).name,
+                    "format": Path(doc_path).suffix.lower(),
+                    "word_count": content.word_count,
+                    "match_context": _get_match_context(content.content, query)
+                })
+        except Exception:
+            # Skip documents that can't be read
+            continue
+
+    if len(candidates) > limit:
+        results.append({
+            "path": None,
+            "filename": None,
+            "truncated": True,
+            "note": (
+                f"stopped after {limit} of {len(candidates)} documents; "
+                "narrow search_path or raise MCP_LIBRE_MAX_SEARCH_FILES"
+            ),
+        })
+
+    return results
+
+
 def _get_match_context(content: str, query: str, context_chars: int = 200) -> str:
     """Get surrounding context for a search match"""
     content_lower = content.lower()
@@ -855,6 +952,7 @@ def _get_match_context(content: str, query: str, context_chars: int = 200) -> st
 
 
 @mcp.tool()
+@storage.backed(read_dirs=["source_dir"], write_dirs=["target_dir"])
 def batch_convert_documents(source_dir: str, target_dir: str, target_format: str, 
                           source_extensions: Optional[List[str]] = None) -> List[ConversionResult]:
     """Convert multiple documents in a directory to a different format
@@ -889,6 +987,7 @@ def batch_convert_documents(source_dir: str, target_dir: str, target_format: str
 
 
 @mcp.tool()
+@storage.backed(reads=["document_paths"], writes=["output_path"])
 def merge_text_documents(document_paths: List[str], output_path: str, 
                         separator: str = "\n\n---\n\n") -> DocumentInfo:
     """Merge multiple text documents into a single document
@@ -915,6 +1014,7 @@ def merge_text_documents(document_paths: List[str], output_path: str,
 
 
 @mcp.tool()
+@storage.backed(reads=["path"])
 def get_document_statistics(path: str) -> Dict[str, Any]:
     """Get detailed statistics about a document
     
@@ -952,6 +1052,39 @@ def get_document_statistics(path: str) -> Dict[str, Any]:
             "file_info": doc_info.model_dump(),
             "error": f"Could not analyze content: {str(e)}"
         }
+
+
+def _configure_http_transport() -> None:
+    """Bind the HTTP transport, and tell it which Host headers to trust.
+
+    The SDK's DNS-rebinding protection refuses any Host header it was not
+    told about, and its default list is effectively localhost-only -- so a
+    server bound to a LAN or VPN address rejects every request with a 421
+    until the address is allowed explicitly.
+
+    This server has no authentication of its own. Only ever bind it to an
+    address that is already protected by the network it is on.
+    """
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    host = os.environ.get("MCP_LIBRE_HOST", "127.0.0.1")
+    port_raw = os.environ.get("MCP_LIBRE_PORT", "8004")
+    try:
+        port = int(port_raw)
+    except ValueError:
+        raise SystemExit(f"MCP_LIBRE_PORT must be an integer (got {port_raw!r})")
+
+    mcp.settings.host = host
+    mcp.settings.port = port
+
+    configured = os.environ.get("MCP_LIBRE_ALLOWED_HOSTS", "")
+    allowed = [h.strip() for h in configured.split(",") if h.strip()]
+    if not allowed:
+        allowed = [f"{host}:{port}", host]
+    mcp.settings.transport_security = TransportSecuritySettings(
+        allowed_hosts=allowed,
+        allowed_origins=allowed + [f"http://{h}" for h in allowed],
+    )
 
 
 # Main server entry point
@@ -992,14 +1125,21 @@ def main():
             return
     
     # Normal server mode - show startup message and run
+    transport = os.environ.get("MCP_LIBRE_TRANSPORT", "stdio")
+    if transport not in ("stdio", "streamable-http", "sse"):
+        raise SystemExit(f"unknown MCP_LIBRE_TRANSPORT: {transport!r}")
+
+    if transport != "stdio":
+        _configure_http_transport()
+
     print("🚀 Starting LibreOffice MCP Server...", file=sys.stderr)
-    print("📡 Running in MCP protocol mode (stdio)", file=sys.stderr)
+    print(f"📡 Transport: {transport}", file=sys.stderr)
+    print(f"📂 Documents: {storage.backend().describe()}", file=sys.stderr)
     print("💡 Use --help for command line options", file=sys.stderr)
-    print("🔌 Connect via MCP clients or test with: cd tests/ && python test_client.py", file=sys.stderr)
     print("", file=sys.stderr)
-    
+
     try:
-        mcp.run()
+        mcp.run(transport=transport)
     except KeyboardInterrupt:
         print("\n👋 LibreOffice MCP Server stopped", file=sys.stderr)
     except Exception as e:
@@ -1099,6 +1239,7 @@ def open_document_in_libreoffice(path: str, readonly: bool = False) -> Dict[str,
         path: Path to the document to open
         readonly: Whether to open in read-only mode (default: False)
     """
+    storage.require_local("open_document_in_libreoffice")
     path_obj = Path(path)
     if not path_obj.exists():
         raise FileNotFoundError(f"Document not found: {path}")
@@ -1141,6 +1282,7 @@ def refresh_document_in_libreoffice(path: str) -> Dict[str, Any]:
     Args:
         path: Path to the document that should be refreshed
     """
+    storage.require_local("refresh_document_in_libreoffice")
     path_obj = Path(path)
     if not path_obj.exists():
         raise FileNotFoundError(f"Document not found: {path}")
@@ -1189,6 +1331,7 @@ def watch_document_changes(path: str, duration_seconds: int = 30) -> Dict[str, A
         path: Path to the document to watch
         duration_seconds: How long to watch for changes (default: 30 seconds)
     """
+    storage.require_local("watch_document_changes")
     path_obj = Path(path)
     if not path_obj.exists():
         raise FileNotFoundError(f"Document not found: {path}")
@@ -1254,6 +1397,7 @@ def create_live_editing_session(path: str, auto_refresh: bool = True) -> Dict[st
         path: Path to the document for live editing
         auto_refresh: Whether to enable automatic refresh detection
     """
+    storage.require_local("create_live_editing_session")
     path_obj = Path(path)
     
     try:
